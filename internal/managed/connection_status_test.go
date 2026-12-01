@@ -239,3 +239,68 @@ func TestConnectionMonitorStopsBeforeCleanup(t *testing.T) {
 		t.Fatal("status leaked after cleanup")
 	}
 }
+
+func TestConnectionStatusGuidanceIsAboutLocalObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   string
+	}{
+		{"limited", http.StatusTooManyRequests, "429"},
+		{"unauthenticated", http.StatusUnauthorized, "拒否"},
+		{"forbidden", http.StatusForbidden, "拒否"},
+		{"other", http.StatusServiceUnavailable, connectionUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/health/control-plane" || r.Header.Get("Authorization") != "" {
+					t.Error("unapproved request")
+				}
+				w.WriteHeader(tc.status)
+				w.Write([]byte("raw-credential-marker-must-never-appear"))
+			}))
+			defer server.Close()
+			file := filepath.Join(t.TempDir(), "health-url.txt")
+			if err := os.WriteFile(file, []byte(server.URL), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got := connectionStatus(context.Background(), file)
+			if !strings.Contains(got, tc.want) || strings.Contains(got, "raw-credential-marker") ||
+				strings.Contains(got, server.URL) || (tc.status != http.StatusServiceUnavailable && !strings.Contains(got, "端末内")) {
+				t.Fatalf("unexpected safe guidance: %s", got)
+			}
+		})
+	}
+}
+
+func TestConnectionStatusBorrowedDeadlineAndLocalRefusal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	file := filepath.Join(t.TempDir(), "health-url.txt")
+	if err := os.WriteFile(file, []byte(server.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	got := connectionStatus(ctx, file)
+	if !strings.Contains(got, "端末内") || !strings.Contains(got, "時間") {
+		t.Errorf("missing local deadline guidance: %s", got)
+	}
+	listener := httptest.NewServer(http.NotFoundHandler())
+	addr := listener.URL
+	listener.Close()
+	if err := os.WriteFile(file, []byte(addr), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got = connectionStatus(context.Background(), file)
+	if !strings.Contains(got, "端末内") || !strings.Contains(got, "接続できません") {
+		t.Errorf("missing local refusal guidance: %s", got)
+	}
+	cancelled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if got := connectionStatus(cancelled, file); got != connectionUnknown {
+		t.Fatalf("cancellation caused misleading status: %s", got)
+	}
+}

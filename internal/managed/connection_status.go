@@ -6,12 +6,15 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -23,6 +26,10 @@ const (
 	connectionOnline
 	connectionRetrying
 	connectionStopped
+	connectionLocalRateLimited
+	connectionLocalAccessDenied
+	connectionLocalTimeout
+	connectionLocalRefused
 )
 
 const connectionUnknown = "OpenAI トンネル 接続状態未確認（最新の通信成功を確認できません）"
@@ -40,6 +47,14 @@ func (s connectionState) message(reconnected bool) string {
 		return "OpenAI トンネル 通信中断・接続エラーを検出（再接続を試行中）"
 	case connectionStopped:
 		return "OpenAI トンネル 切断（ポーリング停止を確認）"
+	case connectionLocalRateLimited:
+		return "OpenAI トンネル 端末内の状態確認が混み合っています（HTTP 429）。連続で試さず、少し待ってください。"
+	case connectionLocalAccessDenied:
+		return "OpenAI トンネル 端末内の状態確認が拒否されました（HTTP 401/403）。このアプリから開始した接続か確認してください。"
+	case connectionLocalTimeout:
+		return "OpenAI トンネル 端末内の状態確認が時間内に応答しません。少し待ち、接続の状態を確認してください。"
+	case connectionLocalRefused:
+		return "OpenAI トンネル 端末内の状態確認先に接続できません。このアプリで接続を開始したか確認してください。"
 	default:
 		return connectionUnknown
 	}
@@ -85,17 +100,46 @@ func readConnectionState(ctx context.Context, file string, client *http.Client) 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return connectionUnconfirmed
+		return classifyLocalStatusError(ctx, err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if ctx.Err() == context.Canceled {
+		return connectionUnconfirmed
+	}
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests:
+		return connectionLocalRateLimited
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return connectionLocalAccessDenied
+	case http.StatusOK:
+		// Validate the bounded snapshot below.
+	default:
 		return connectionUnconfirmed
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 24*1024+1))
-	if err != nil || len(data) > 24*1024 {
+	if len(data) > 24*1024 || ctx.Err() == context.Canceled {
 		return connectionUnconfirmed
 	}
+	if err != nil {
+		return classifyLocalStatusError(ctx, err)
+	}
 	return classifyConnection(data, time.Now())
+}
+
+func classifyLocalStatusError(ctx context.Context, err error) connectionState {
+	// Windows connect returns the Winsock WSAECONNREFUSED value.
+	const winsockConnectionRefused = syscall.Errno(10061)
+	if ctx.Err() == context.Canceled || errors.Is(err, context.Canceled) {
+		return connectionUnconfirmed
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return connectionLocalTimeout
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || (runtime.GOOS == "windows" && errors.Is(err, winsockConnectionRefused)) {
+		return connectionLocalRefused
+	}
+	return connectionUnconfirmed
 }
 
 // These are passive observations, not a new probe or proof of MCP success.
